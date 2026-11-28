@@ -9,10 +9,13 @@ fn read_array<const N: usize>(
     let bytes = input
         .get(..N)
         .ok_or(CompactDecodingError::UnexpectedEnd)?;
+
     let array = bytes
         .try_into()
         .map_err(|_| CompactDecodingError::UnexpectedEnd)?;
+
     *input = &input[N..];
+
     Ok(array)
 }
 
@@ -66,7 +69,9 @@ pub(super) fn write_string(
 ) -> Result<(), CompactEncodingError> {
     u32::try_from(value.len())
         .map_err(|_| CompactEncodingError::StringTooLong)?;
+
     write_string_unchecked(buffer, value);
+
     Ok(())
 }
 
@@ -112,6 +117,7 @@ pub(super) fn read_bool(
     };
 
     *input = remaining;
+
     Ok(value)
 }
 
@@ -130,31 +136,25 @@ pub(super) fn read_string<'a>(
         .map_err(|_| CompactDecodingError::InvalidUtf8)?;
 
     *input = &remaining[length..];
+
     Ok(value)
 }
 
 /// Read a string from bytes produced exclusively by our private encoder.
-/// Length/bounds checks remain active even in optimized builds.
-///
-/// # Safety invariant
-/// `write_string_unchecked` copies bytes from a valid `&str` and stores its
-/// length; the ring stores complete encoded records and copies whole payloads
-/// when growing. Reuse only space that no longer contains retained records. No API exposes mutable retained payload bytes.
-/// If any of those properties change, this function must be revisited.
 #[cfg(not(feature = "storage-validation"))]
 pub(super) fn read_trusted_string<'a>(
     input: &mut &'a [u8]
 ) -> Result<&'a str, CompactDecodingError> {
     let mut remaining = *input;
     let length = read_u32(&mut remaining)? as usize;
+
     let bytes = remaining
         .get(..length)
         .ok_or(CompactDecodingError::UnexpectedEnd)?;
 
-    // SAFETY: The private encoder only copies valid UTF-8 `&str` bytes.
-    // The store never exposes mutable access to its encoded payloads.
     let value = unsafe { std::str::from_utf8_unchecked(bytes) };
     *input = &remaining[length..];
+
     Ok(value)
 }
 

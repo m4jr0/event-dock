@@ -26,15 +26,19 @@ impl PayloadBuffer {
         if len == 0 || len > self.bytes.len() - self.live_bytes {
             return None;
         }
+
         if self.live_bytes == 0 {
             return Some(0);
         }
+
         if self.tail <= self.head {
             return (len <= self.head - self.tail).then_some(self.tail);
         }
+
         if len <= self.bytes.len() - self.tail {
             return Some(self.tail);
         }
+
         (len <= self.head).then_some(0)
     }
 
@@ -44,12 +48,16 @@ impl PayloadBuffer {
     ) -> Option<usize> {
         let offset = self.placement(payload.len())?;
         let end = offset + payload.len();
+
         self.bytes[offset..end].copy_from_slice(payload);
+
         if self.live_bytes == 0 {
             self.head = offset;
         }
+
         self.tail = end;
         self.live_bytes += payload.len();
+
         Some(offset)
     }
 
@@ -64,8 +72,10 @@ impl PayloadBuffer {
         assert_eq!(offset, self.head);
         assert!(len > 0 && len <= self.live_bytes);
         assert!(len <= self.bytes.len() - offset);
+
         let remaining = self.live_bytes - len;
         assert_eq!(next.is_none(), remaining == 0);
+
         if let Some(next) = next {
             assert!(next < self.bytes.len());
             assert!(next == offset + len || next == 0);
@@ -74,6 +84,7 @@ impl PayloadBuffer {
             self.head = 0;
             self.tail = 0;
         }
+
         self.live_bytes = remaining;
     }
 
@@ -118,10 +129,12 @@ mod tests {
         let mut ring = PayloadBuffer::new(10);
         assert_eq!(ring.push(b"abcd"), Some(0));
         assert_eq!(ring.push(b"efgh"), Some(4));
+
         ring.release(0, 4, Some(4));
         assert_eq!(ring.push(b"ijk"), Some(0));
         assert_eq!(ring.get(4, 4), Some(b"efgh".as_slice()));
         assert_eq!(ring.push(b"zz"), None);
+
         ring.release(4, 4, Some(0));
         assert_eq!(ring.push(b"zz"), Some(3));
         assert_eq!(ring.get(0, 3), Some(b"ijk".as_slice()));
@@ -132,6 +145,7 @@ mod tests {
         let mut ring = PayloadBuffer::new(4);
         assert_eq!(ring.push(b"abcd"), Some(0));
         assert_eq!(ring.push(b"x"), None);
+
         ring.release(0, 4, None);
         assert_eq!(ring.push(b"xy"), Some(0));
         assert_eq!(ring.get(0, 2), Some(b"xy".as_slice()));
@@ -144,6 +158,7 @@ mod tests {
         let mut ring = PayloadBuffer::new(10);
         assert_eq!(ring.push(b"abcd"), Some(0));
         assert_eq!(ring.push(b"efgh"), Some(4));
+
         ring.release(0, 4, Some(4));
         assert_eq!(ring.push(b"ijkl"), Some(0));
         assert_eq!(ring.push(b"x"), None);
@@ -156,30 +171,37 @@ mod tests {
         let mut ring = PayloadBuffer::new(127);
         let mut records: VecDeque<(usize, Vec<u8>)> = VecDeque::new();
         let mut state = 12345_u32;
+
         for _ in 0..10000 {
             state = state
                 .wrapping_mul(1664525)
                 .wrapping_add(1013904223);
+
             let len = (state as usize % 127) + 1;
             let payload = vec![(state >> 16) as u8; len];
+
             loop {
                 if let Some(offset) = ring.push(&payload) {
                     records.push_back((offset, payload));
                     break;
                 }
+
                 let (offset, old) = records.pop_front().unwrap();
+
                 ring.release(
                     offset,
                     old.len(),
                     records.front().map(|record| record.0),
                 );
             }
+
             for (offset, expected) in &records {
                 assert_eq!(
                     ring.get(*offset, expected.len()),
                     Some(expected.as_slice())
                 );
             }
+
             assert_eq!(
                 ring.live_bytes,
                 records

@@ -94,8 +94,10 @@ impl Workload {
             Some((count, bytes)) => {
                 CompactEventStore::with_limits(count, bytes)
             }
+
             None => CompactEventStore::new(),
         };
+
         let inputs = if self.variable { variable } else { fixed };
         measure(store, inputs, self.warmup, self.query)
     }

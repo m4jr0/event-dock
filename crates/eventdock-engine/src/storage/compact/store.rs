@@ -1,7 +1,7 @@
 use super::payload::PayloadBuffer;
 use super::{
     CompactDecodingError, EventMetadata, FieldIter, PayloadView,
-    decode_retained_header, encode_payload,
+    decode_retained_header, encode_payload, encoded_payload_size,
 };
 use crate::{
     EventId, EventStorage, EventSummary, EventViewAccess, FieldView,
@@ -20,6 +20,7 @@ pub struct CompactEventStore {
     retention: crate::RetentionStatistics,
     max_events: Option<usize>,
     max_payload_bytes: Option<usize>,
+
     // Reused across insertions; not part of retained payload storage.
     encoding_scratch: Vec<u8>,
 }
@@ -58,30 +59,6 @@ impl<'a> CompactEventView<'a> {
     pub fn fields(&self) -> FieldIter<'a> {
         self.payload.fields()
     }
-}
-
-// Include length prefixes, field count and field tags in the encoded size.
-fn encoded_payload_size(event: IncomingEventRef<'_>) -> usize {
-    let mut bytes = 12usize
-        .saturating_add(event.source.len())
-        .saturating_add(event.message.len());
-    for (name, value) in event.fields.iter() {
-        let value_bytes = match value {
-            crate::FieldValue::Null => 0,
-            crate::FieldValue::Bool(_) => 1,
-            crate::FieldValue::I64(_)
-            | crate::FieldValue::U64(_)
-            | crate::FieldValue::F64(_) => 8,
-            crate::FieldValue::String(value) => {
-                4usize.saturating_add(value.len())
-            }
-        };
-        bytes = bytes
-            .saturating_add(5)
-            .saturating_add(name.len())
-            .saturating_add(value_bytes);
-    }
-    bytes
 }
 
 fn event_summary(metadata: &EventMetadata) -> EventSummary {
@@ -144,6 +121,7 @@ impl CompactEventStore {
             .metadata
             .pop_front()
             .expect("oldest event");
+
         self.payloads.release(
             oldest.payload_offset,
             oldest.payload_len,
@@ -151,6 +129,7 @@ impl CompactEventStore {
                 .front()
                 .map(|metadata| metadata.payload_offset),
         );
+
         oldest.payload_len
     }
 
@@ -158,34 +137,23 @@ impl CompactEventStore {
         if self.next_id == EventId::MAX {
             return Err(StorageError::IdExhausted);
         }
+
         Ok(())
     }
 
     fn encode_event(
         &mut self,
         event: IncomingEventRef<'_>,
-    ) -> Result<Vec<u8>, StorageError> {
-        let mut encoded = std::mem::take(&mut self.encoding_scratch);
-        encoded.clear();
-        if let Err(error) = encode_payload(
-            &mut encoded,
+    ) -> Result<(), StorageError> {
+        self.encoding_scratch.clear();
+        encode_payload(
+            &mut self.encoding_scratch,
             event.source,
             event.message,
             event.fields,
-        ) {
-            encoded.clear();
-            self.encoding_scratch = encoded;
-            return Err(error.into());
-        }
-        Ok(encoded)
-    }
+        )?;
 
-    fn recycle_encoding_buffer(
-        &mut self,
-        mut encoded: Vec<u8>,
-    ) {
-        encoded.clear();
-        self.encoding_scratch = encoded;
+        Ok(())
     }
 
     fn ensure_payload_fits(
@@ -198,6 +166,7 @@ impl CompactEventStore {
         {
             return Err(StorageError::PayloadTooLarge);
         }
+
         Ok(())
     }
 
@@ -211,17 +180,13 @@ impl CompactEventStore {
         }
     }
 
-    fn live_payload_bytes(&self) -> usize {
-        self.payloads.live_bytes()
-    }
-
     fn evict_to_payload_limit(
         &mut self,
         incoming: usize,
     ) {
         if let Some(limit) = self.max_payload_bytes {
             while !self.metadata.is_empty()
-                && self.live_payload_bytes() > limit - incoming
+                && self.payloads.live_bytes() > limit - incoming
             {
                 let bytes = self.evict_oldest();
                 self.retention.payload_limit_evictions += 1;
@@ -256,14 +221,24 @@ impl CompactEventStore {
         &mut self,
         incoming: usize,
     ) {
+        let capacity = self.compute_growth_capacity(incoming);
+        self.reallocate_payloads(capacity);
+    }
+
+    fn compute_growth_capacity(
+        &self,
+        incoming: usize,
+    ) -> usize {
         let required = self
-            .live_payload_bytes()
+            .payloads
+            .live_bytes()
             .checked_add(incoming)
             .expect("payload capacity overflow");
-        // Allow physical slack for contiguous records without reducing retention.
+
         let ceiling = self
             .max_payload_bytes
             .map_or(usize::MAX, |limit| limit.saturating_mul(2));
+
         let capacity = self
             .payloads
             .capacity()
@@ -271,53 +246,68 @@ impl CompactEventStore {
             .max(4096)
             .max(required)
             .min(ceiling);
+
         assert!(
             capacity > self.payloads.capacity(),
             "no contiguous payload space"
         );
+
+        capacity
+    }
+
+    fn reallocate_payloads(
+        &mut self,
+        capacity: usize,
+    ) {
         let mut replacement = PayloadBuffer::new(capacity);
+
         for metadata in &mut self.metadata {
             let bytes = self
                 .payloads
                 .get(metadata.payload_offset, metadata.payload_len)
                 .expect("retained payload");
+
             metadata.payload_offset = replacement
                 .push(bytes)
                 .expect("grown payload space");
         }
+
         self.payloads = replacement;
     }
 
-    fn allocate_payload(
-        &mut self,
-        encoded: &[u8],
-    ) -> usize {
-        if let Some(offset) = self.payloads.push(encoded) {
+    fn allocate_payload(&mut self) -> usize {
+        if let Some(offset) = self
+            .payloads
+            .push(&self.encoding_scratch)
+        {
             return offset;
         }
-        self.grow_payloads(encoded.len());
+
+        self.grow_payloads(self.encoding_scratch.len());
+
         self.payloads
-            .push(encoded)
+            .push(&self.encoding_scratch)
             .expect("grown payload space")
     }
 
     fn append_event(
         &mut self,
         event: IncomingEventRef<'_>,
-        encoded: &[u8],
     ) -> EventId {
         let id = self.next_id;
         self.next_id += 1; // Checked by ensure_id_available before mutation.
 
-        let offset = self.allocate_payload(encoded);
+        let offset = self.allocate_payload();
+
         self.metadata.push_back(EventMetadata {
             id,
             occurred_at: event.timestamp,
             received_at: Timestamp::now(),
             level: event.level,
             payload_offset: offset,
-            payload_len: encoded.len(),
+            payload_len: self.encoding_scratch.len(),
         });
+
         id
     }
 
@@ -327,32 +317,39 @@ impl CompactEventStore {
         event: IncomingEventRef<'_>,
     ) -> Result<EventId, StorageError> {
         self.ensure_id_available()?;
+
         if self.max_payload_bytes.is_some() {
             self.ensure_payload_fits(encoded_payload_size(event))?;
         }
-        let encoded = self.encode_event(event)?;
-        if let Err(error) = self.ensure_payload_fits(encoded.len()) {
-            self.recycle_encoding_buffer(encoded);
+
+        self.encode_event(event)?;
+        let length = self.encoding_scratch.len();
+
+        if let Err(error) = self.ensure_payload_fits(length) {
+            self.encoding_scratch.clear();
             return Err(error);
         }
 
-        self.make_room(encoded.len());
-        let id = self.append_event(event, &encoded);
-        self.recycle_encoding_buffer(encoded);
+        self.make_room(length);
+        let id = self.append_event(event);
+        self.encoding_scratch.clear();
 
         debug_assert!(
             self.metadata
                 .back()
                 .is_some_and(|last| last.id == id)
         );
+
         debug_assert!(
             self.max_events
                 .is_none_or(|limit| self.metadata.len() <= limit)
         );
+
         debug_assert!(
             self.max_payload_bytes
-                .is_none_or(|limit| self.live_payload_bytes() <= limit)
+                .is_none_or(|limit| self.payloads.live_bytes() <= limit)
         );
+
         Ok(id)
     }
 
@@ -367,7 +364,7 @@ impl CompactEventStore {
 
         if self
             .max_payload_bytes
-            .is_some_and(|limit| self.live_payload_bytes() > limit)
+            .is_some_and(|limit| self.payloads.live_bytes() > limit)
         {
             return false;
         }
@@ -397,7 +394,7 @@ impl CompactEventStore {
             .iter()
             .map(|metadata| metadata.payload_len)
             .sum::<usize>()
-            != self.live_payload_bytes()
+            != self.payloads.live_bytes()
         {
             return false;
         }
@@ -483,14 +480,14 @@ impl CompactEventStore {
 
     /// Return retained encoded bytes, excluding unused ring space.
     pub fn payload_bytes(&self) -> usize {
-        self.live_payload_bytes()
+        self.payloads.live_bytes()
     }
 
     /// Report retained bytes and container allocations without scanning events.
     pub fn memory_usage(&self) -> crate::StorageMemoryUsage {
         let metadata_size = std::mem::size_of::<EventMetadata>();
         crate::StorageMemoryUsage {
-            live_payload_bytes: self.live_payload_bytes(),
+            live_payload_bytes: self.payloads.live_bytes(),
             payload_allocated_bytes: self.payloads.allocated_bytes(),
             live_metadata_bytes: self.metadata.len() * metadata_size,
             metadata_allocated_bytes: self.metadata.capacity() * metadata_size,
@@ -858,7 +855,6 @@ mod tests {
                 .iter()
                 .any(|field| field.name == "null")
         );
-
         assert!(
             fields
                 .iter()
@@ -1072,7 +1068,14 @@ mod tests {
             before
         );
 
-        assert!(store.encoding_scratch.capacity() >= capacity);
+        assert_eq!(store.encoding_scratch.capacity(), capacity);
+        assert!(store.encoding_scratch.is_empty());
+
+        store
+            .push(IncomingEventRef::from(&first))
+            .unwrap();
+        assert_eq!(store.encoding_scratch.capacity(), capacity);
+        assert!(store.encoding_scratch.is_empty());
         assert!(store.retention_invariants_hold());
     }
 }

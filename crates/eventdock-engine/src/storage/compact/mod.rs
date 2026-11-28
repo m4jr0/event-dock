@@ -127,6 +127,39 @@ pub struct FieldView<'a> {
     pub value: FieldValueView<'a>,
 }
 
+fn encoded_payload_size(event: crate::IncomingEventRef<'_>) -> usize {
+    //   Source length prefix (4 bytes)
+    // + Message length prefix (4 bytes)
+    // + Field count (4 bytes)
+    let mut bytes = 12usize
+        .saturating_add(event.source.len())
+        .saturating_add(event.message.len());
+
+    for (name, value) in event.fields.iter() {
+        let value_bytes = match value {
+            crate::FieldValue::Null => 0,
+            crate::FieldValue::Bool(_) => 1,
+
+            crate::FieldValue::I64(_)
+            | crate::FieldValue::U64(_)
+            | crate::FieldValue::F64(_) => 8,
+
+            crate::FieldValue::String(value) => {
+                4usize.saturating_add(value.len())
+            }
+        };
+
+        bytes = bytes
+            //   Field name length prefix (4 bytes)
+            // + Field type (1 byte)
+            .saturating_add(5)
+            .saturating_add(name.len())
+            .saturating_add(value_bytes);
+    }
+
+    bytes
+}
+
 fn encode_payload(
     buffer: &mut Vec<u8>,
     source: &str,
@@ -182,6 +215,7 @@ fn write_field(
 ) -> Result<(), CompactEncodingError> {
     validate_field(name, value)?;
     write_field_unchecked(buffer, name, value);
+
     Ok(())
 }
 
@@ -191,6 +225,7 @@ fn write_field_unchecked(
     value: &FieldValue,
 ) {
     write_string_unchecked(buffer, name);
+
     match value {
         FieldValue::Null => write_u8(buffer, FieldTag::Null as u8),
 
@@ -220,6 +255,7 @@ fn write_field_unchecked(
         }
     }
 }
+
 #[cfg(any(test, feature = "storage-validation"))]
 fn read_field<'a>(
     input: &mut &'a [u8]
@@ -244,8 +280,6 @@ fn read_field<'a>(
     Ok(FieldView { name, value })
 }
 
-/// Checked reads for diagnostic builds, trusted reads for retained internal data.
-/// The checked decoder remains available for malformed-input tests.
 #[cfg(feature = "storage-validation")]
 fn read_retained_string<'a>(
     input: &mut &'a [u8]
@@ -266,27 +300,31 @@ fn read_retained_field<'a>(
     let mut remaining = *input;
     let name = read_retained_string(&mut remaining)?;
     let tag = FieldTag::try_from(read_u8(&mut remaining)?)?;
+
     let value = match tag {
         FieldTag::Null => FieldValueView::Null,
         FieldTag::Bool => FieldValueView::Bool(read_bool(&mut remaining)?),
         FieldTag::I64 => FieldValueView::I64(read_i64(&mut remaining)?),
         FieldTag::U64 => FieldValueView::U64(read_u64(&mut remaining)?),
         FieldTag::F64 => FieldValueView::F64(read_f64(&mut remaining)?),
+
         FieldTag::String => {
             FieldValueView::String(read_retained_string(&mut remaining)?)
         }
     };
+
     *input = remaining;
+
     Ok(FieldView { name, value })
 }
 
-/// Decode a header from a payload retained by CompactEventStore.
 fn decode_retained_header(
     mut input: &[u8]
 ) -> Result<PayloadView<'_>, CompactDecodingError> {
     let source = read_retained_string(&mut input)?;
     let message = read_retained_string(&mut input)?;
     let field_count = read_u32(&mut input)?;
+
     Ok(PayloadView {
         source,
         message,
@@ -295,8 +333,6 @@ fn decode_retained_header(
     })
 }
 
-// Validate the header (including bounds and UTF-8), leaving fields for lazy decoding.
-// This is not an unchecked operation; it does not validate the encoded fields.
 #[cfg(any(test, feature = "storage-validation"))]
 fn decode_payload_header(
     mut input: &[u8]
@@ -345,21 +381,51 @@ mod tests {
         fields.insert("null", FieldValue::Null);
         fields.insert("string", "café 猫");
         fields.insert("unsigned", u64::MAX);
+
         fields
+    }
+
+    #[test]
+    fn encoded_size_matches_payload() {
+        let mut empty_entry = Fields::new();
+        empty_entry.insert("", "");
+        empty_entry.insert("猫", "🌟");
+
+        for fields in [Fields::new(), sample_fields(), empty_entry] {
+            for (source, message) in
+                [("", ""), ("source", "message"), ("café", "猫 🌟")]
+            {
+                let event = crate::IncomingEventRef {
+                    timestamp: Timestamp::from_unix_nanos(0),
+                    source,
+                    level: LogLevel::Info,
+                    message,
+                    fields: &fields,
+                };
+                let expected = encoded_payload_size(event);
+                let mut buffer = Vec::new();
+                encode_payload(&mut buffer, source, message, &fields).unwrap();
+                assert_eq!(expected, buffer.len());
+            }
+        }
     }
 
     #[test]
     fn retained_header_and_fields_round_trip() {
         let fields = sample_fields();
         let mut buffer = Vec::new();
+
         encode_payload(&mut buffer, "café 猫", "message 🌟", &fields).unwrap();
+
         let view = decode_retained_header(&buffer).unwrap();
         assert_eq!(view.source, "café 猫");
         assert_eq!(view.message, "message 🌟");
+
         let values: Vec<_> = view
             .fields()
             .collect::<Result<_, _>>()
             .unwrap();
+
         assert_eq!(values.len(), fields.len());
         assert_eq!(values[4].value, FieldValueView::String("café 猫"));
     }
@@ -368,6 +434,7 @@ mod tests {
     fn complete_payload_round_trip() {
         let fields = sample_fields();
         let mut buffer = Vec::new();
+
         encode_payload(&mut buffer, "source", "message", &fields).unwrap();
 
         let view = decode_payload(&buffer).unwrap();
@@ -464,6 +531,7 @@ mod tests {
             .unwrap();
 
         buffer.pop();
+
         let view = decode_payload_header(&buffer).unwrap();
         assert_eq!(view.message, "message");
 
