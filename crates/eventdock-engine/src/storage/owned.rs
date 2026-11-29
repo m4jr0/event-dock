@@ -45,6 +45,7 @@ impl EventStore {
             .next_id
             .checked_add(1)
             .ok_or(StorageError::IdExhausted)?;
+
         let event = IncomingEvent::from(event);
         let id = self.next_id;
         self.next_id = next_id;
@@ -108,6 +109,7 @@ fn owned_field<'a>(
         crate::FieldValue::I64(value) => crate::FieldValueView::I64(*value),
         crate::FieldValue::U64(value) => crate::FieldValueView::U64(*value),
         crate::FieldValue::F64(value) => crate::FieldValueView::F64(*value),
+
         crate::FieldValue::String(value) => {
             crate::FieldValueView::String(value)
         }
@@ -235,12 +237,14 @@ mod tests {
                 .unwrap(),
             0
         );
+
         assert_eq!(
             store
                 .push(IncomingEventRef::from(&make_event("bar")))
                 .unwrap(),
             1
         );
+
         assert_eq!(
             store
                 .push(IncomingEventRef::from(&make_event("baz")))

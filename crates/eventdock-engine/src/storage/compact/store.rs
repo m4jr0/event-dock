@@ -370,6 +370,7 @@ impl CompactEventStore {
         }
 
         let mut ranges = Vec::new();
+
         for metadata in &self.metadata {
             let Some(end) = metadata
                 .payload_offset
@@ -382,13 +383,16 @@ impl CompactEventStore {
             }
             ranges.push((metadata.payload_offset, end));
         }
+
         ranges.sort_unstable();
+
         if ranges
             .windows(2)
             .any(|pair| pair[0].1 > pair[1].0)
         {
             return false;
         }
+
         if self
             .metadata
             .iter()
@@ -442,6 +446,7 @@ impl CompactEventStore {
 
         #[cfg(feature = "storage-validation")]
         super::decode_payload(bytes)?;
+
         let payload = decode_retained_header(bytes)?;
         Ok(CompactEventView { metadata, payload })
     }
@@ -486,6 +491,7 @@ impl CompactEventStore {
     /// Report retained bytes and container allocations without scanning events.
     pub fn memory_usage(&self) -> crate::StorageMemoryUsage {
         let metadata_size = std::mem::size_of::<EventMetadata>();
+
         crate::StorageMemoryUsage {
             live_payload_bytes: self.payloads.live_bytes(),
             payload_allocated_bytes: self.payloads.allocated_bytes(),
@@ -581,6 +587,7 @@ mod tests {
         event.timestamp = Timestamp::from_unix_nanos(123);
         event.fields.insert("count", 42_i64);
         event.fields.insert("enabled", true);
+
         event
     }
 
@@ -670,13 +677,16 @@ mod tests {
         let mut expected = VecDeque::new();
         let mut live = 0;
         let mut state = 12345_u32;
+
         for id in 0..10000 {
             state = state
                 .wrapping_mul(1664525)
                 .wrapping_add(1013904223);
+
             let message = format!("{id}:{}", "x".repeat(state as usize % 800));
             let input = event(&message);
             let mut encoded = Vec::new();
+
             encode_payload(
                 &mut encoded,
                 &input.source,
@@ -684,22 +694,28 @@ mod tests {
                 &input.fields,
             )
             .unwrap();
+
             let len = encoded.len();
+
             while expected.len() >= 31 || live + len > 1024 {
                 let (_, _, old_len) = expected.pop_front().unwrap();
                 live -= old_len;
             }
+
             assert_eq!(
                 store
                     .push(IncomingEventRef::from(&input))
                     .unwrap(),
                 id
             );
+
             expected.push_back((id, message, len));
             live += len;
+
             assert_eq!(store.len(), expected.len());
             assert_eq!(store.payload_bytes(), live);
             assert!(store.retention_invariants_hold());
+
             for (view, (expected_id, message, _)) in store.iter().zip(&expected)
             {
                 assert_eq!(view.id(), *expected_id);
@@ -712,16 +728,21 @@ mod tests {
     fn oversized_event_does_not_grow_scratch() {
         let mut store = CompactEventStore::with_limits(10, 128);
         let event = crate::IncomingEvent::new("foo", LogLevel::Info, "small");
+
         store
             .push(IncomingEventRef::from(&event))
             .unwrap();
+
         let capacity = store.encoding_scratch.capacity();
+
         let large =
             crate::IncomingEvent::new("foo", LogLevel::Info, "x".repeat(4096));
+
         assert!(matches!(
             store.push(IncomingEventRef::from(&large)),
             Err(StorageError::PayloadTooLarge)
         ));
+
         assert_eq!(store.encoding_scratch.capacity(), capacity);
         assert_eq!(store.len(), 1);
     }
@@ -730,32 +751,43 @@ mod tests {
     fn memory_usage_tracks_retained_and_allocated_bytes() {
         let mut store = CompactEventStore::with_limits(2, 256);
         assert_eq!(store.memory_usage(), crate::StorageMemoryUsage::default());
+
         let input = event("data");
+
         for _ in 0..10 {
             store
                 .push(IncomingEventRef::from(&input))
                 .unwrap();
+
             let usage = store.memory_usage();
             assert_eq!(usage.live_payload_bytes, store.payload_bytes());
+
             assert_eq!(
                 usage.live_metadata_bytes,
                 store.len() * std::mem::size_of::<EventMetadata>()
             );
+
             assert!(usage.payload_allocated_bytes >= usage.live_payload_bytes);
+
             assert!(
                 usage.metadata_allocated_bytes >= usage.live_metadata_bytes
             );
+
             assert_eq!(usage.allocated_bytes(), store.allocated_bytes());
             assert!(usage.allocated_bytes() >= usage.live_bytes());
         }
+
         assert_eq!(store.len(), 2);
+
         let before = store.memory_usage();
         let oversized = event(&"x".repeat(1024));
+
         assert!(
             store
                 .push(IncomingEventRef::from(&oversized))
                 .is_err()
         );
+
         let after = store.memory_usage();
         assert_eq!(before, after);
     }
@@ -763,6 +795,7 @@ mod tests {
     #[test]
     fn new_store_is_empty() {
         let store = CompactEventStore::new();
+
         assert!(store.is_empty());
         assert_eq!(store.len(), 0);
         assert_eq!(store.payload_bytes(), 0);
@@ -779,6 +812,7 @@ mod tests {
             .unwrap();
 
         let view = store.get(id).unwrap();
+
         assert_eq!(id, 0);
         assert_eq!(view.id(), id);
         assert_eq!(view.occurred_at(), input.timestamp);
@@ -837,6 +871,7 @@ mod tests {
             .unwrap();
 
         let view = store.get(0).unwrap();
+
         let fields: Vec<_> = view
             .fields()
             .collect::<Result<_, _>>()
@@ -923,6 +958,7 @@ mod tests {
 
         let end =
             store.metadata[0].payload_offset + store.metadata[0].payload_len;
+
         store
             .payloads
             .truncate_for_test(end - 1);
@@ -948,8 +984,8 @@ mod tests {
         store
             .payloads
             .truncate_for_test(end - 1);
-        store.metadata[0].payload_len -= 1;
 
+        store.metadata[0].payload_len -= 1;
         let result = store.view(&store.metadata[0]);
 
         #[cfg(feature = "storage-validation")]
@@ -960,6 +996,7 @@ mod tests {
             let view = result.unwrap();
 
             assert_eq!(view.message(), "data");
+
             assert!(view.fields().any(|field| {
                 matches!(field, Err(CompactDecodingError::UnexpectedEnd))
             }));
@@ -970,48 +1007,59 @@ mod tests {
     fn retention_statistics_classify_evictions() {
         let input = event("data");
         let mut probe = CompactEventStore::new();
+
         probe
             .push(IncomingEventRef::from(&input))
             .unwrap();
+
         let bytes = probe.payload_bytes();
         let mut count = CompactEventStore::with_limits(1, bytes);
         let mut payload = CompactEventStore::with_limits(2, bytes);
+
         for store in [&mut count, &mut payload] {
             for _ in 0..3 {
                 store
                     .push(IncomingEventRef::from(&input))
                     .unwrap();
             }
+
             let stats = store.retention_statistics();
             assert_eq!(stats.evicted_total(), 2);
             assert_eq!(stats.evicted_payload_bytes, 2 * bytes as u64);
             assert_eq!(store.len(), 1);
+
             let oversized = event(&"x".repeat(bytes + 1));
+
             assert!(
                 store
                     .push(IncomingEventRef::from(&oversized))
                     .is_err()
             );
+
             assert_eq!(store.retention_statistics(), stats);
         }
+
         assert_eq!(
             count
                 .retention_statistics()
                 .event_limit_evictions,
             2
         );
+
         assert_eq!(
             count
                 .retention_statistics()
                 .payload_limit_evictions,
             0
         );
+
         assert_eq!(
             payload
                 .retention_statistics()
                 .event_limit_evictions,
             0
         );
+
         assert_eq!(
             payload
                 .retention_statistics()
@@ -1074,6 +1122,7 @@ mod tests {
         store
             .push(IncomingEventRef::from(&first))
             .unwrap();
+
         assert_eq!(store.encoding_scratch.capacity(), capacity);
         assert!(store.encoding_scratch.is_empty());
         assert!(store.retention_invariants_hold());

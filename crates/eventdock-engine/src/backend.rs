@@ -203,7 +203,7 @@ impl Backend {
     pub fn is_running(&self) -> bool {
         self.storage
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .is_some_and(|worker| !worker.has_finished_worker())
     }
 
     /// Stop the ingestion source without destroying retained events.

@@ -36,13 +36,6 @@ pub trait EventViewAccess {
 }
 
 /// Shared storage contract, using GATs for backend-specific borrowed views.
-///
-/// `push` consumes only a borrowed input for the duration of the call. A successful
-/// insertion assigns a monotonically increasing ID and retains its own data.
-/// Validation errors and ID exhaustion leave previously retained events intact.
-/// `get` borrows from the store; metadata iteration follows insertion order and
-/// supports reverse traversal. `capacity` is an optional event-count limit,
-/// independent of any backend-specific byte limit.
 pub trait EventStorage {
     type View<'a>: EventViewAccess
     where
